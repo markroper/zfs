@@ -5245,10 +5245,15 @@ zil_replay_prime_task(void *arg)
 		if (bs == 0)
 			goto out;
 
-		uint64_t end = off + len;
+		/*
+		 * A range that reaches UINT64_MAX frees to the end of the
+		 * file, which has no partial last block.  Don't let end wrap.
+		 */
+		boolean_t to_eof = (len >= UINT64_MAX - off);
+		uint64_t end = to_eof ? UINT64_MAX : off + len;
 		boolean_t head = zrp->zrp_data &&
 		    (off % bs != 0 || len < bs);
-		boolean_t tail = zrp->zrp_data && end % bs != 0 &&
+		boolean_t tail = zrp->zrp_data && !to_eof && end % bs != 0 &&
 		    (!head || (end - 1) / bs != off / bs);
 
 		if (head) {
@@ -5266,6 +5271,11 @@ zil_replay_prime_task(void *arg)
 out:
 		dnode_rele(dn, FTAG);
 	}
+#ifdef ZFS_DEBUG
+	/* Lets slog_replay_prime_race see that replay waited for this. */
+	if (zfs_zil_replay_prime_delay_ms != 0)
+		zfs_dbgmsg("ZIL replay prime task done");
+#endif
 	kmem_free(zrp, zrp->zrp_size);
 }
 
@@ -5529,13 +5539,21 @@ zil_replay_prime_record(zilog_t *zilog, zil_replay_prime_state_t *zrps,
 	}
 	case TX_TRUNCATE: {
 		const lr_truncate_t *lrt = (const lr_truncate_t *)lr;
+		uint64_t len;
 
 		if (lr->lrc_reclen < sizeof (lr_truncate_t))
 			break;
-		/* A length of zero frees to the end of the file. */
-		zil_replay_prime_dispatch(zilog, zrps, lrt->lr_foid, NULL, 0,
-		    lrt->lr_offset, lrt->lr_length == 0 ? UINT64_MAX :
-		    lrt->lr_length, B_TRUE);
+		/*
+		 * In a file system a length of zero frees to the end of the
+		 * file (zfs_freesp()); in a zvol it frees nothing.
+		 */
+		len = lrt->lr_length;
+		if (len == 0 && dmu_objset_type(os) == DMU_OST_ZFS)
+			len = UINT64_MAX;
+		if (len != 0) {
+			zil_replay_prime_dispatch(zilog, zrps, lrt->lr_foid,
+			    NULL, 0, lrt->lr_offset, len, B_TRUE);
+		}
 		break;
 	}
 	case TX_CLONE_RANGE: {
@@ -5708,10 +5726,12 @@ again:
 		 */
 		/*
 		 * A prime task's dnode hold can also make creating an
-		 * object fail (dnode_try_claim() returns ENOSPC for a held
-		 * slot), so wait for them first.  The wait before a create
-		 * above is what keeps such a hold from arriving after that
-		 * check; this one only lets the retry succeed.
+		 * object fail: dnode_check_slots_free() treats a held slot,
+		 * including the one being created, as in use, so
+		 * dnode_try_claim() returns ENOSPC.  So wait for the prime
+		 * tasks first.  The wait before a create above is what keeps
+		 * such a hold from arriving after that check; this one only
+		 * lets the retry succeed.
 		 */
 		if (zr->zr_prime_wait != NULL)
 			zil_replay_prime_wait(zr->zr_prime_wait);

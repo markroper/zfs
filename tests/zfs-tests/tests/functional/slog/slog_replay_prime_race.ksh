@@ -38,6 +38,7 @@ tunable_exists ZIL_REPLAY_PRIME_DELAY_MS ||
 typeset BIG_DATASET="$TESTPOOL/big"
 typeset SMALL_DATASET="$TESTPOOL/small"
 typeset DBGMSG_NEW="$TEST_BASE_DIR/dbgmsg.new"
+typeset DMESG_NEW="$TEST_BASE_DIR/dmesg.new"
 typeset -i BIG_FILE_COUNT=200
 typeset -i SMALL_FILE_COUNT=50
 typeset -i prime_saved=0
@@ -45,7 +46,6 @@ typeset -i delay_saved=0
 typeset -i prime_delay_saved=0
 typeset -i txg_saved=0
 typeset -i dbgmsg_saved=0
-typeset -i dbgmsg_lines
 
 function cleanup_prime_race
 {
@@ -57,7 +57,7 @@ function cleanup_prime_race
 	    log_must restore_tunable ZIL_REPLAY_PRIME_DELAY_MS
 	(( txg_saved != 0 )) && log_must restore_tunable TXG_TIMEOUT
 	(( dbgmsg_saved != 0 )) && log_must restore_tunable DBGMSG_MAXSIZE
-	rm -f "$DBGMSG_NEW"
+	rm -f "$DBGMSG_NEW" "$DMESG_NEW"
 	cleanup
 }
 
@@ -79,13 +79,11 @@ function write_patterns
 }
 
 #
-# Save the debug messages logged after the first dbgmsg_lines lines in
-# DBGMSG_NEW. FreeBSD can't clear the log, so the test skips the old lines
-# instead, and raises DBGMSG_MAXSIZE so that none are dropped while it runs.
+# Save the debug messages logged since dbgmsg_mark in DBGMSG_NEW.
 #
 function save_new_dbgmsgs
 {
-	dbgmsg_read | tail -n +$(( dbgmsg_lines + 1 )) > "$DBGMSG_NEW" ||
+	dbgmsg_since_mark > "$DBGMSG_NEW" ||
 	    log_fail "Couldn't read the debug message log"
 }
 
@@ -127,7 +125,6 @@ log_must set_tunable32 ZIL_REPLAY_PRIME_ARC 1
 log_must set_tunable32 ZIL_REPLAY_RECORD_DELAY_MS 20
 log_must set_tunable32 ZIL_REPLAY_PRIME_DELAY_MS 0
 log_must set_tunable32 TXG_TIMEOUT 1
-log_must set_tunable32 DBGMSG_MAXSIZE $((1 << 28))
 
 log_must zpool create "$TESTPOOL" $VDEV
 log_must zfs create "$BIG_DATASET"
@@ -156,7 +153,7 @@ log_must zpool export "$TESTPOOL"
 
 typeset -i dmesg_lines
 dmesg_lines=$(dmesg | wc -l)
-dbgmsg_lines=$(dbgmsg_read | wc -l)
+dbgmsg_mark
 log_must zpool import -f -d "$VDIR" "$TESTPOOL"
 save_new_dbgmsgs
 
@@ -195,17 +192,30 @@ log_must eval "zdb -iv '$BIG_DATASET' 2>&1 | grep -q TX_WRITE"
 
 log_must zfs unmount "$BIG_DATASET"
 log_must zpool export "$TESTPOOL"
-dbgmsg_lines=$(dbgmsg_read | wc -l)
+dbgmsg_mark
 log_must zpool import -f -d "$VDIR" "$TESTPOOL"
 save_new_dbgmsgs
 
-log_must grep -Eq \
-    "Waiting for ZIL replay prime tasks" \
-    "$DBGMSG_NEW"
+#
+# The one prime task sleeps for ZIL_REPLAY_PRIME_DELAY_MS, so replay reaches
+# its final wait while the task is still running.  Replay logs "Waiting" when
+# it starts a wait with tasks dispatched, and the task logs "done" as it
+# finishes.  "Waiting" before "done" shows the wait started with the task
+# outstanding, rather than after it had already finished, and finding "done"
+# once zpool import returns shows replay didn't return before the task did.
+#
+typeset -i wait_line done_line
+wait_line=$(grep -n -m 1 "Waiting for ZIL replay prime tasks" \
+    "$DBGMSG_NEW" | cut -d: -f1)
+done_line=$(grep -n -m 1 "ZIL replay prime task done" "$DBGMSG_NEW" |
+    cut -d: -f1)
+(( wait_line > 0 )) || log_fail "Replay didn't wait for its prime tasks"
+(( done_line > 0 )) || log_fail "The prime task didn't finish during import"
+(( wait_line < done_line )) ||
+    log_fail "Replay started waiting only after the prime task finished"
 verify_patterns "$BIG_DATASET" 1 after_
 
-typeset dmesg_new="$TEST_BASE_DIR/dmesg.new"
-log_must eval "dmesg | tail -n +$(( dmesg_lines + 1 )) > '$dmesg_new'"
-log_mustnot grep -q "ZFS replay transaction error" "$dmesg_new"
+log_must eval "dmesg | tail -n +$(( dmesg_lines + 1 )) > '$DMESG_NEW'"
+log_mustnot grep -q "ZFS replay transaction error" "$DMESG_NEW"
 
 log_pass "ZIL replay isolated priming state and drained prime callbacks"

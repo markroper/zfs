@@ -38,6 +38,7 @@ typeset VOLUME=$ZVOL_DEVDIR/$TESTPOOL/$TESTVOL
 typeset MNTPNT=$TESTDIR/$TESTVOL
 typeset FSTYPE=none
 typeset -i prime_saved=0
+typeset -i dbgmsg_saved=0
 
 function cleanup_prime_volume
 {
@@ -46,6 +47,7 @@ function cleanup_prime_volume
 		rmdir $MNTPNT
 	fi
 	(( prime_saved != 0 )) && restore_tunable ZIL_REPLAY_PRIME_ARC
+	(( dbgmsg_saved != 0 )) && restore_tunable DBGMSG_MAXSIZE
 	cleanup
 }
 
@@ -55,6 +57,8 @@ log_onexit cleanup_prime_volume
 log_must setup
 log_must save_tunable ZIL_REPLAY_PRIME_ARC
 prime_saved=1
+log_must save_tunable DBGMSG_MAXSIZE
+dbgmsg_saved=1
 
 #
 # 1. Create the volume and file system, and fill the files.
@@ -110,11 +114,10 @@ log_must_busy zpool export $TESTPOOL
 # 4. Replay with priming and verify.
 #
 log_must set_tunable32 ZIL_REPLAY_PRIME_ARC 1
-typeset -i before=$(prime_arc_count)
+dbgmsg_mark
 log_must zpool import -f -d $VDIR $TESTPOOL
 block_device_wait
-typeset -i after=$(prime_arc_count)
-(( after > before )) || log_fail "ARC priming did not run during replay"
+(( $(prime_arc_count) > 0 )) || log_fail "ARC priming did not run during replay"
 
 log_must mount $VOLUME $MNTPNT
 typeset checksum1=$(cat $MNTPNT/f.* | xxh128digest)

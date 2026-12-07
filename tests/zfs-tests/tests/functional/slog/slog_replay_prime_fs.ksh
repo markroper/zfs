@@ -46,11 +46,13 @@ typeset SAVED=$TEST_BASE_DIR/disk-slog.saved
 typeset FS=/$TESTPOOL/$TESTFS
 typeset -i prime_saved=0
 typeset -i bclone_saved=0
+typeset -i dbgmsg_saved=0
 
 function cleanup_prime_fs
 {
 	(( prime_saved != 0 )) && restore_tunable ZIL_REPLAY_PRIME_ARC
 	(( bclone_saved != 0 )) && restore_tunable BCLONE_ENABLED
+	(( dbgmsg_saved != 0 )) && restore_tunable DBGMSG_MAXSIZE
 	rm -rf $SAVED
 	cleanup
 }
@@ -80,6 +82,8 @@ prime_saved=1
 log_must save_tunable BCLONE_ENABLED
 bclone_saved=1
 log_must set_tunable32 BCLONE_ENABLED 1
+log_must save_tunable DBGMSG_MAXSIZE
+dbgmsg_saved=1
 
 log_must zpool create $TESTPOOL $VDEV log $SDEV
 log_must zfs create -o recordsize=128k -o compression=off -o xattr=dir \
@@ -265,10 +269,9 @@ save_vdevs
 # 4. Replay with priming.
 #
 log_must set_tunable32 ZIL_REPLAY_PRIME_ARC 1
-typeset -i before=$(prime_arc_count)
+dbgmsg_mark
 log_must zpool import -f -d $VDIR $TESTPOOL
-typeset -i after=$(prime_arc_count)
-(( after > before )) || log_fail "ARC priming did not run during replay"
+(( $(prime_arc_count) > 0 )) || log_fail "ARC priming did not run during replay"
 
 log_note "Verify primed replay against the copy"
 log_must replay_directory_diff $TESTDIR/copy $FS

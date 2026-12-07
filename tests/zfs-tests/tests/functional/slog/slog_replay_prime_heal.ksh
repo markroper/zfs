@@ -39,10 +39,12 @@ typeset FS=/$TESTPOOL/$TESTFS
 typeset LEG_A=$VDIR/a
 typeset LEG_B=$VDIR/b
 typeset -i prime_saved=0
+typeset -i dbgmsg_saved=0
 
 function cleanup_prime_heal
 {
 	(( prime_saved != 0 )) && restore_tunable ZIL_REPLAY_PRIME_ARC
+	(( dbgmsg_saved != 0 )) && restore_tunable DBGMSG_MAXSIZE
 	cleanup
 }
 
@@ -52,6 +54,8 @@ log_onexit cleanup_prime_heal
 log_must setup
 log_must save_tunable ZIL_REPLAY_PRIME_ARC
 prime_saved=1
+log_must save_tunable DBGMSG_MAXSIZE
+dbgmsg_saved=1
 
 log_must zpool create $TESTPOOL mirror $LEG_A $LEG_B log $SDEV
 log_must zfs create -o recordsize=128k -o compression=off $TESTPOOL/$TESTFS
@@ -98,10 +102,9 @@ log_must dd if=/dev/urandom of=$LEG_B bs=1M seek=4 count=$((size_mb - 8)) \
 # 5. Replay with priming.
 #
 log_must set_tunable32 ZIL_REPLAY_PRIME_ARC 1
-typeset -i before=$(prime_arc_count)
+dbgmsg_mark
 log_must zpool import -f -d $VDIR $TESTPOOL
-typeset -i after=$(prime_arc_count)
-(( after > before )) || log_fail "ARC priming did not run during replay"
+(( $(prime_arc_count) > 0 )) || log_fail "ARC priming did not run during replay"
 
 #
 # 6. Verify the replayed file system and the error counts.
