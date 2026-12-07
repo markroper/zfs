@@ -2778,6 +2778,10 @@ large.
 .Pp
 The whole log is primed before replay starts, so the benefit depends on the
 prefetched blocks still being in the ARC when replay reaches them.
+Reading the log itself is serial and is not sped up.
+When the log is on the pool's high-latency devices rather than a separate log
+device, each log block costs one read, so logs of many small synchronous
+commits gain much less than logs of batched operations.
 Objects that the log creates are not primed.
 Each replay tracks at most 262144 objects; past that, the rest of the log is
 not primed.

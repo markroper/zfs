@@ -110,6 +110,14 @@ log_must zpool import -f -d $VDIR $TESTPOOL
 # 6. Verify the replayed file system and the error counts.
 #
 log_must replay_directory_diff $TESTDIR/copy $FS
+#
+# Checksum errors found by prefetches aren't counted, but the damaged side's
+# CKSUM count also includes ordinary reads: import and mount metadata, and
+# priming's dnode and directory reads.  So it's nonzero once the damage is
+# read.  "No known data errors" checks the persistent error log, which only
+# records blocks that neither side could supply.  Together they show that
+# the damage was read and repaired.
+#
 typeset -i cksum=$(zpool status -p $TESTPOOL | \
     awk -v leg=$LEG_B '$1 == leg { print $5 }')
 (( cksum > 0 )) || log_fail "no checksum errors on the damaged side"
