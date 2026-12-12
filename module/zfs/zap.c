@@ -382,7 +382,9 @@ zap_prefetch_by_dnode(dnode_t *dn, const char *name)
 		return (SET_ERROR(ENOTSUP));
 	}
 
-	fzap_prefetch(zn);
+	/* A microzap is all in block 0, which locking it has read. */
+	if (!zap->zap_ismicro)
+		fzap_prefetch(zn);
 	zap_name_free(zn);
 	zap_unlock(zap, FTAG);
 	return (err);
