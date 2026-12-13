@@ -930,117 +930,294 @@ dmu_prefetch_by_dnode_impl(dnode_t *dn, int64_t level, uint64_t offset,
 	rw_exit(&dn->dn_struct_rwlock);
 }
 
-typedef struct dmu_prefetch_async_arg {
-	dbuf_prefetch_os_t	dpaa_os;
-	uint64_t		dpaa_object;
-	uint64_t		dpaa_slot;	/* of the dnode in its block */
-	int64_t			dpaa_level;
-	uint64_t		dpaa_offset;
-	uint64_t		dpaa_len;
-	zio_priority_t		dpaa_prio;
-} dmu_prefetch_async_arg_t;
+/* State of one dmu_object_phys_async() call. */
+typedef struct dmu_object_phys_arg {
+	dbuf_prefetch_os_t	dopa_os;
+	uint64_t		dopa_object;
+	uint64_t		dopa_slot;	/* of the dnode in its block */
+	dmu_object_phys_cb_t	*dopa_cb;
+	void			*dopa_arg;
+} dmu_object_phys_arg_t;
 
 /*
- * The dnode block of an object being prefetched by dmu_prefetch_async() has
- * been read.  Find the object's dnode in it and continue from there.
+ * The dnode block of an object being read by dmu_object_phys_async() has
+ * been read.  Find the object's dnode in it and pass it on.
  */
 static void
-dmu_prefetch_async_done(void *arg, uint64_t level, uint64_t blkid,
+dmu_object_phys_done(void *arg, uint64_t level, uint64_t blkid,
     arc_buf_t *abuf)
 {
 	(void) level, (void) blkid;
-	dmu_prefetch_async_arg_t *dpaa = arg;
-	uint64_t slot = dpaa->dpaa_slot;
+	dmu_object_phys_arg_t *dopa = arg;
+	uint64_t slot = dopa->dopa_slot;
+	const dnode_phys_t *dnp = NULL;
 
-	if (abuf == NULL)
-		goto out;
+	if (abuf != NULL) {
+		/*
+		 * Encrypted dnode blocks are read raw, but they are never
+		 * compressed, and only their bonus buffers are unreadable.
+		 * The ARC byteswaps them like any other.
+		 */
+		ASSERT3U(arc_get_compression(abuf), ==, ZIO_COMPRESS_OFF);
 
-	/*
-	 * Encrypted dnode blocks are read raw, but they are never compressed,
-	 * and only their bonus buffers are unreadable.  The ARC byteswaps
-	 * them like any other.
-	 */
-	ASSERT3U(arc_get_compression(abuf), ==, ZIO_COMPRESS_OFF);
+		const dnode_phys_t *dnb = abuf->b_data;
+		uint64_t nslots = arc_buf_size(abuf) >> DNODE_SHIFT;
+		uint64_t i = 0;
 
-	const dnode_phys_t *dnb = abuf->b_data;
-	uint64_t nslots = arc_buf_size(abuf) >> DNODE_SHIFT;
-	uint64_t i = 0;
-
-	/*
-	 * Walk to the dnode, skipping the extra slots of larger ones, and
-	 * give up where dnode_hold() would fail: on a free or interior slot.
-	 */
-	ASSERT3U(slot, <, nslots);
-	while (i < slot) {
-		if (dnb[i].dn_type == DMU_OT_NONE)
-			i++;
-		else
-			i += dnb[i].dn_extra_slots + 1;
+		/*
+		 * Walk to the dnode, skipping the extra slots of larger ones,
+		 * and give up where dnode_hold() would fail: on a free or
+		 * interior slot.
+		 */
+		ASSERT3U(slot, <, nslots);
+		while (i < slot) {
+			if (dnb[i].dn_type == DMU_OT_NONE)
+				i++;
+			else
+				i += dnb[i].dn_extra_slots + 1;
+		}
+		if (i == slot && dnb[slot].dn_type != DMU_OT_NONE)
+			dnp = &dnb[slot];
 	}
-	const dnode_phys_t *dnp = &dnb[slot];
-	if (i != slot || dnp->dn_type == DMU_OT_NONE)
-		goto out;
-
-	uint32_t datablksz = dnp->dn_datablkszsec << SPA_MINBLOCKSHIFT;
-	uint8_t datablkshift = ISP2(datablksz) ? highbit64(datablksz - 1) : 0;
-	dmu_prefetch_plan_t p;
-
-	dmu_prefetch_plan(datablkshift, datablksz, dnp->dn_indblkshift,
-	    dnp->dn_maxblkid, dpaa->dpaa_level, dpaa->dpaa_offset,
-	    dpaa->dpaa_len, dmu_prefetch_max, &p);
-	for (uint64_t b = p.dpp_start; b < p.dpp_end; b++) {
-		(void) dbuf_prefetch_phys(&dpaa->dpaa_os, dpaa->dpaa_object,
-		    dnp, dpaa->dpaa_level, b, dpaa->dpaa_prio);
-	}
-	for (uint64_t b = p.dpp_start2; b < p.dpp_end2; b++) {
-		(void) dbuf_prefetch_phys(&dpaa->dpaa_os, dpaa->dpaa_object,
-		    dnp, p.dpp_level2, b, dpaa->dpaa_prio);
-	}
-out:
-	kmem_free(dpaa, sizeof (*dpaa));
+	dopa->dopa_cb(dopa->dopa_arg, &dopa->dopa_os, dopa->dopa_object, dnp);
+	kmem_free(dopa, sizeof (*dopa));
 }
 
 /*
  * A dnode_t is attached to the dbuf of its dnode block once that is read,
  * and every dbuf of the object holds the dnode_t, so if that dbuf is not
  * cached, nothing of the object is, and nothing can be dirty: its on-disk
- * tree is current.  Prefetch such an object without a dnode hold, which
- * would wait for its dnode block: read that block asynchronously, joining
- * a read in progress, and continue from the dnode found there.  Return
- * B_FALSE, so the caller holds the dnode, if the dnode block is cached or
- * in the ARC, which makes the hold cheap and caches the object's dbufs for
- * the next prefetch.
+ * tree is current.  For such an object, read its dnode block without a
+ * dnode hold, which would wait for it, joining a read in progress, and call
+ * cb exactly once with arg and the object's on-disk dnode, or with NULL if
+ * it was not read or the object is not allocated.  The dnode is in a buffer
+ * that goes away when cb returns.
+ *
+ * cb may run in I/O completion context, so it must not block, nor use os,
+ * which may be gone by then; dpo has what reading the object's blocks with
+ * dbuf_prefetch_phys() needs.
+ *
+ * Return B_FALSE without calling cb, so the caller holds the dnode, if the
+ * dnode block is cached or in the ARC, which makes the hold cheap and caches
+ * the object's dbufs for the next time.
  */
-static boolean_t
-dmu_prefetch_async(objset_t *os, uint64_t object, int64_t level,
-    uint64_t offset, uint64_t len, zio_priority_t pri)
+boolean_t
+dmu_object_phys_async(objset_t *os, uint64_t object, zio_priority_t pri,
+    dmu_object_phys_cb_t *cb, void *arg)
 {
 	dnode_t *mdn = DMU_META_DNODE(os);
 
 	if (object == 0 || object >= DN_MAX_OBJECT)
 		return (B_FALSE);
 
-	dmu_prefetch_async_arg_t *dpaa = kmem_alloc(sizeof (*dpaa), KM_SLEEP);
-	dbuf_prefetch_os_init(os, &dpaa->dpaa_os);
-	dpaa->dpaa_object = object;
-	dpaa->dpaa_level = level;
-	dpaa->dpaa_offset = offset;
-	dpaa->dpaa_len = len;
-	dpaa->dpaa_prio = pri;
+	dmu_object_phys_arg_t *dopa = kmem_alloc(sizeof (*dopa), KM_SLEEP);
+	dbuf_prefetch_os_init(os, &dopa->dopa_os);
+	dopa->dopa_object = object;
+	dopa->dopa_cb = cb;
+	dopa->dopa_arg = arg;
 
 	rw_enter(&mdn->dn_struct_rwlock, RW_READER);
 	uint64_t blkid = dbuf_whichblock(mdn, 0,
 	    object * sizeof (dnode_phys_t));
-	dpaa->dpaa_slot = object & ((mdn->dn_datablksz >> DNODE_SHIFT) - 1);
+	dopa->dopa_slot = object & ((mdn->dn_datablksz >> DNODE_SHIFT) - 1);
 	int res = dbuf_prefetch_data(mdn, 0, blkid, pri,
-	    dmu_prefetch_async_done, dpaa);
+	    dmu_object_phys_done, dopa);
 	rw_exit(&mdn->dn_struct_rwlock);
 	if (res < 0) {
-		kmem_free(dpaa, sizeof (*dpaa));
+		kmem_free(dopa, sizeof (*dopa));
 		return (B_FALSE);
 	}
 	return (B_TRUE);
 }
+
+/*
+ * Prefetch [offset, offset + len) at level of an object that has no
+ * dnode_t, from its on-disk dnode dnp, as dmu_prefetch_by_dnode() does.
+ */
+static void
+dmu_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const dnode_phys_t *dnp, int64_t level, uint64_t offset, uint64_t len,
+    zio_priority_t pri)
+{
+	uint32_t datablksz = dnp->dn_datablkszsec << SPA_MINBLOCKSHIFT;
+	uint8_t datablkshift = ISP2(datablksz) ? highbit64(datablksz - 1) : 0;
+	dmu_prefetch_plan_t p;
+
+	dmu_prefetch_plan(datablkshift, datablksz, dnp->dn_indblkshift,
+	    dnp->dn_maxblkid, level, offset, len, dmu_prefetch_max, &p);
+	for (uint64_t b = p.dpp_start; b < p.dpp_end; b++)
+		(void) dbuf_prefetch_phys(dpo, object, dnp, level, b, pri);
+	for (uint64_t b = p.dpp_start2; b < p.dpp_end2; b++) {
+		(void) dbuf_prefetch_phys(dpo, object, dnp, p.dpp_level2, b,
+		    pri);
+	}
+}
+
+/* A range of an object to prefetch once its on-disk dnode is read. */
+typedef struct dmu_prefetch_async_arg {
+	int64_t			dpaa_level;	/* for dmu_prefetch() */
+	int			dpaa_edges;	/* for dmu_prefetch_edges() */
+	uint64_t		dpaa_offset;
+	uint64_t		dpaa_len;
+	zio_priority_t		dpaa_prio;
+} dmu_prefetch_async_arg_t;
+
+/*
+ * Read the on-disk dnode of an object that has no dnode_t, and have cb
+ * prefetch the range from it; see dmu_object_phys_async().  Return B_FALSE,
+ * so the caller holds the dnode, if the dnode block is cached or in the ARC.
+ */
+static boolean_t
+dmu_prefetch_async_impl(objset_t *os, uint64_t object, int64_t level,
+    int edges, uint64_t offset, uint64_t len, zio_priority_t pri,
+    dmu_object_phys_cb_t *cb)
+{
+	dmu_prefetch_async_arg_t *dpaa = kmem_alloc(sizeof (*dpaa), KM_SLEEP);
+
+	dpaa->dpaa_level = level;
+	dpaa->dpaa_edges = edges;
+	dpaa->dpaa_offset = offset;
+	dpaa->dpaa_len = len;
+	dpaa->dpaa_prio = pri;
+	if (dmu_object_phys_async(os, object, pri, cb, dpaa))
+		return (B_TRUE);
+	kmem_free(dpaa, sizeof (*dpaa));
+	return (B_FALSE);
+}
+
+static void
+dmu_prefetch_async_done(void *arg, const dbuf_prefetch_os_t *dpo,
+    uint64_t object, const dnode_phys_t *dnp)
+{
+	dmu_prefetch_async_arg_t *dpaa = arg;
+
+	if (dnp != NULL) {
+		dmu_prefetch_phys(dpo, object, dnp, dpaa->dpaa_level,
+		    dpaa->dpaa_offset, dpaa->dpaa_len, dpaa->dpaa_prio);
+	}
+	kmem_free(dpaa, sizeof (*dpaa));
+}
+
+/*
+ * Prefetch an object without a dnode hold, which would wait for its dnode
+ * block, if it has no dnode_t.  Return B_FALSE, so the caller holds the
+ * dnode, if the dnode block is cached or in the ARC.
+ */
+static boolean_t
+dmu_prefetch_async(objset_t *os, uint64_t object, int64_t level,
+    uint64_t offset, uint64_t len, zio_priority_t pri)
+{
+	return (dmu_prefetch_async_impl(os, object, level, 0, offset, len,
+	    pri, dmu_prefetch_async_done));
+}
+
+/*
+ * Find which data blocks of [offset, offset + len), with blocks of blksz
+ * bytes, must be read: the first one (*headp), at offset, and the last one
+ * (*tailp), at *lastp, if they are only partly covered and edges allows
+ * them; and block 0 (*growp) if it is an object's only block and the range
+ * may grow it, as growing its block size reads it.  A range that reaches
+ * UINT64_MAX ends at the end of the object: it has no partly covered last
+ * block, and it grows the object only if it starts past block 0, as when
+ * a size change extends the object.  Block 0 may also be read for nothing,
+ * if it is already as large as it can grow.
+ */
+static void
+dmu_prefetch_edges_plan(uint64_t blksz, uint64_t maxblkid, int edges,
+    uint64_t offset, uint64_t len, boolean_t *headp, boolean_t *tailp,
+    boolean_t *growp, uint64_t *lastp)
+{
+	boolean_t to_end = (len >= UINT64_MAX - offset);
+	uint64_t end = to_end ? UINT64_MAX : offset + len;
+
+	*headp = ((edges & DMU_PREFETCH_HEAD) &&
+	    (offset % blksz != 0 || len < blksz));
+	*tailp = ((edges & DMU_PREFETCH_TAIL) && !to_end &&
+	    end % blksz != 0 &&
+	    (!*headp || (end - 1) / blksz != offset / blksz));
+	*growp = (maxblkid == 0 && (to_end ? offset : end) > blksz &&
+	    !(*headp && offset < blksz));
+	*lastp = end - 1;
+}
+
+static void
+dmu_prefetch_edges_done(void *arg, const dbuf_prefetch_os_t *dpo,
+    uint64_t object, const dnode_phys_t *dnp)
+{
+	dmu_prefetch_async_arg_t *dpaa = arg;
+	uint64_t off = dpaa->dpaa_offset;
+	uint64_t len = dpaa->dpaa_len;
+	zio_priority_t pri = dpaa->dpaa_prio;
+	uint64_t blksz, last;
+	boolean_t head, tail, grow;
+
+	if (dnp == NULL || dnp->dn_datablkszsec == 0)
+		goto out;
+	blksz = (uint64_t)dnp->dn_datablkszsec << SPA_MINBLOCKSHIFT;
+	dmu_prefetch_edges_plan(blksz, dnp->dn_maxblkid, dpaa->dpaa_edges,
+	    off, len, &head, &tail, &grow, &last);
+	if (head)
+		dmu_prefetch_phys(dpo, object, dnp, 0, off, 1, pri);
+	if (tail)
+		dmu_prefetch_phys(dpo, object, dnp, 0, last, 1, pri);
+	if (grow)
+		dmu_prefetch_phys(dpo, object, dnp, 0, 0, 1, pri);
+	if (dnp->dn_nlevels > 1)
+		dmu_prefetch_phys(dpo, object, dnp, 1, off, len, pri);
+out:
+	kmem_free(dpaa, sizeof (*dpaa));
+}
+
+/*
+ * Prefetch what overwriting or freeing [offset, offset + len) of an object
+ * will read: the data blocks it covers only partly, which edges limits to
+ * the first or last (DMU_PREFETCH_HEAD, DMU_PREFETCH_TAIL), block 0 of a
+ * single-block object the range grows, and the indirect blocks over the
+ * range.  Data blocks it covers whole are replaced without being read, so
+ * they are not prefetched.  A len reaching past UINT64_MAX means to the
+ * end of the object.  Doesn't wait for the dnode.
+ */
+void
+dmu_prefetch_edges(objset_t *os, uint64_t object, uint64_t offset,
+    uint64_t len, int edges, zio_priority_t pri)
+{
+	uint64_t blksz, maxblkid, last;
+	boolean_t head, tail, grow;
+	uint8_t nlevels;
+	dnode_t *dn;
+
+	if (dmu_prefetch_max == 0 || len == 0)
+		return;
+	len = MIN(len, UINT64_MAX - offset);
+
+	if (dmu_prefetch_async_impl(os, object, 0, edges, offset, len, pri,
+	    dmu_prefetch_edges_done))
+		return;
+
+	if (dnode_hold(os, object, FTAG, &dn) != 0)
+		return;
+	rw_enter(&dn->dn_struct_rwlock, RW_READER);
+	blksz = dn->dn_datablksz;
+	nlevels = dn->dn_nlevels;
+	rw_exit(&dn->dn_struct_rwlock);
+	maxblkid = dnode_maxblkid(dn);
+
+	/* A dnode being allocated has no block size yet. */
+	if (blksz != 0) {
+		dmu_prefetch_edges_plan(blksz, maxblkid, edges, offset, len,
+		    &head, &tail, &grow, &last);
+		if (head)
+			dmu_prefetch_by_dnode(dn, 0, offset, 1, pri);
+		if (tail)
+			dmu_prefetch_by_dnode(dn, 0, last, 1, pri);
+		if (grow)
+			dmu_prefetch_by_dnode(dn, 0, 0, 1, pri);
+		if (nlevels > 1)
+			dmu_prefetch_by_dnode(dn, 1, offset, len, pri);
+	}
+	dnode_rele(dn, FTAG);
+}
+
 
 void
 dmu_prefetch_by_dnode(dnode_t *dn, int64_t level, uint64_t offset,
@@ -1211,6 +1388,25 @@ dmu_prefetch_dnode(objset_t *os, uint64_t object, zio_priority_t pri)
 
 	dnode_t *dn = DMU_META_DNODE(os);
 	rw_enter(&dn->dn_struct_rwlock, RW_READER);
+	uint64_t blkid = dbuf_whichblock(dn, 0, object * sizeof (dnode_phys_t));
+	dbuf_prefetch(dn, 0, blkid, pri, 0);
+	rw_exit(&dn->dn_struct_rwlock);
+}
+
+/*
+ * Like dmu_prefetch_dnode(), but for I/O completion context: give up rather
+ * than wait for the meta-dnode's lock.  The caller must keep the objset
+ * held until this returns.
+ */
+void
+dmu_prefetch_dnode_nowait(objset_t *os, uint64_t object, zio_priority_t pri)
+{
+	if (object == 0 || object >= DN_MAX_OBJECT)
+		return;
+
+	dnode_t *dn = DMU_META_DNODE(os);
+	if (!rw_tryenter(&dn->dn_struct_rwlock, RW_READER))
+		return;
 	uint64_t blkid = dbuf_whichblock(dn, 0, object * sizeof (dnode_phys_t));
 	dbuf_prefetch(dn, 0, blkid, pri, 0);
 	rw_exit(&dn->dn_struct_rwlock);
@@ -3426,6 +3622,8 @@ EXPORT_SYMBOL(dmu_buf_rele_array);
 EXPORT_SYMBOL(dmu_prefetch);
 EXPORT_SYMBOL(dmu_prefetch_by_dnode);
 EXPORT_SYMBOL(dmu_prefetch_dnode);
+EXPORT_SYMBOL(dmu_prefetch_dnode_nowait);
+EXPORT_SYMBOL(dmu_prefetch_edges);
 EXPORT_SYMBOL(dmu_prefetch_stream);
 EXPORT_SYMBOL(dmu_prefetch_stream_by_dnode);
 EXPORT_SYMBOL(dmu_free_range);

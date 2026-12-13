@@ -4131,26 +4131,26 @@ dbuf_prefetch_os_init(objset_t *os, dbuf_prefetch_os_t *dpo)
  * dirty, so the on-disk tree is current and there's no cached indirect
  * block to start from.  Like dn_phys, dnp is trusted.
  */
-int
-dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
+static int
+dbuf_prefetch_phys_common(const dbuf_prefetch_os_t *dpo, uint64_t object,
     const dnode_phys_t *dnp, int64_t level, uint64_t blkid,
-    zio_priority_t prio)
+    zio_priority_t prio, dbuf_prefetch_data_fn data_cb, void *arg)
 {
 	int nlevels = dnp->dn_nlevels;
 	int epbs = dnp->dn_indblkshift - SPA_BLKPTRSHIFT;
 	dmu_object_type_t type = dnp->dn_type;
 
 	if (level >= nlevels || dnp->dn_nblkptr == 0)
-		return (0);
+		goto no_issue;
 	if (dnp->dn_maxblkid < blkid << (epbs * level))
-		return (0);
+		goto no_issue;
 
 	int curlevel = nlevels - 1;
 	uint64_t curblkid = blkid >> (epbs * (curlevel - level));
 	ASSERT3U(curblkid, <, dnp->dn_nblkptr);
 	blkptr_t bp = dnp->dn_blkptr[curblkid];
 	if (BP_IS_HOLE(&bp) || BP_IS_REDACTED(&bp))
-		return (0);
+		goto no_issue;
 	ASSERT3U(curlevel, ==, BP_GET_LEVEL(&bp));
 
 	dbuf_prefetch_arg_t *dpa = kmem_zalloc(sizeof (*dpa), KM_SLEEP);
@@ -4159,6 +4159,8 @@ dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
 	dpa->dpa_prio = prio;
 	dpa->dpa_spa = dpo->dpo_spa;
 	dpa->dpa_epbs = epbs;
+	dpa->dpa_data_cb = data_cb;
+	dpa->dpa_arg = arg;
 
 	/* As DNODE_LEVEL_IS_CACHEABLE() and dnode_level_is_l2cacheable(). */
 	if (dpo->dpo_primary_cache != ZFS_CACHE_ALL &&
@@ -4187,6 +4189,35 @@ dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
 		    &iter_aflags, &zb);
 	}
 	return (1);
+no_issue:
+	if (data_cb != NULL)
+		data_cb(arg, level, blkid, NULL);
+	return (0);
+}
+
+int
+dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const dnode_phys_t *dnp, int64_t level, uint64_t blkid,
+    zio_priority_t prio)
+{
+	return (dbuf_prefetch_phys_common(dpo, object, dnp, level, blkid,
+	    prio, NULL, NULL));
+}
+
+/*
+ * Like dbuf_prefetch_phys(), but pass the block to cb once it is read, as
+ * dbuf_prefetch_data() does.  There is no dbuf to use instead, so cb is
+ * always called exactly once, possibly before this returns, and with a NULL
+ * buffer if the block was not read (it is a hole, embedded or past the end).
+ * cb may run in I/O completion context, so it must not block.
+ */
+int
+dbuf_prefetch_phys_data(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const dnode_phys_t *dnp, int64_t level, uint64_t blkid,
+    zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg)
+{
+	return (dbuf_prefetch_phys_common(dpo, object, dnp, level, blkid,
+	    prio, cb, arg));
 }
 
 /*

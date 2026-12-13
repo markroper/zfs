@@ -383,6 +383,9 @@ void dbuf_prefetch_os_init(struct objset *os, dbuf_prefetch_os_t *dpo);
 int dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
     const struct dnode_phys *dnp, int64_t level, uint64_t blkid,
     zio_priority_t prio);
+int dbuf_prefetch_phys_data(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const struct dnode_phys *dnp, int64_t level, uint64_t blkid,
+    zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg);
 
 void dbuf_add_ref(dmu_buf_impl_t *db, const void *tag);
 boolean_t dbuf_try_add_ref(dmu_buf_t *db, objset_t *os, uint64_t obj,

@@ -282,6 +282,17 @@ int dmu_write_uio_direct(dnode_t *, zfs_uio_t *, uint64_t, dmu_flags_t,
     dmu_tx_t *);
 #endif
 
+/*
+ * Called by dmu_object_phys_async() with an object's on-disk dnode, or
+ * NULL, and what reading the object's blocks with dbuf_prefetch_phys()
+ * needs; see there.
+ */
+typedef void dmu_object_phys_cb_t(void *arg, const dbuf_prefetch_os_t *dpo,
+    uint64_t object, const dnode_phys_t *dnp);
+
+boolean_t dmu_object_phys_async(objset_t *os, uint64_t object,
+    zio_priority_t pri, dmu_object_phys_cb_t *cb, void *arg);
+
 #ifdef	__cplusplus
 }
 #endif
