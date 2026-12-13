@@ -279,6 +279,8 @@ boolean_t mzap_normalization_conflict(zap_t *zap, zap_name_t *zn,
     mzap_ent_t *mze, zfs_btree_index_t *idx);
 void mzap_addent(zap_name_t *zn, uint64_t value);
 void mzap_byteswap(mzap_phys_t *buf, size_t size);
+int mzap_lookup_phys(const void *buf, size_t size, const char *name,
+    uint64_t *valuep);
 uint64_t zap_get_micro_max_size(spa_t *spa);
 
 /* Fatzap implementation. */

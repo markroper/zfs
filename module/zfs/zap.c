@@ -22,6 +22,7 @@
 #include <sys/zfs_context.h>
 #include <sys/dmu.h>
 #include <sys/dnode.h>
+#include <sys/dmu_impl.h>
 #include <sys/btree.h>
 #include <sys/zap.h>
 #include <sys/zap_impl.h>
@@ -400,6 +401,163 @@ zap_prefetch(objset_t *os, uint64_t zapobj, const char *name)
 	err = zap_prefetch_by_dnode(dn, name);
 	dnode_rele(dn, FTAG);
 	return (err);
+}
+
+/* zap_lookup_async */
+
+typedef struct zap_lookup_async_arg {
+	zap_lookup_cb_t		*zla_cb;
+	void			*zla_arg;
+	zio_priority_t		zla_prio;
+	size_t			zla_size;	/* allocated size of this */
+	char			zla_name[];
+} zap_lookup_async_arg_t;
+
+static void
+zap_lookup_async_fini(zap_lookup_async_arg_t *zla, int err, uint64_t value)
+{
+	if (zla->zla_cb != NULL)
+		zla->zla_cb(zla->zla_arg, err, value);
+	kmem_free(zla, zla->zla_size);
+}
+
+/*
+ * Block 0 of the ZAP has been read, without a zap_t: if it is a microzap,
+ * look the name up in it.
+ */
+static void
+zap_lookup_async_block(void *arg, uint64_t level, uint64_t blkid,
+    arc_buf_t *abuf)
+{
+	(void) level, (void) blkid;
+	zap_lookup_async_arg_t *zla = arg;
+	uint64_t value = 0;
+	int err = 0;
+
+	if (abuf == NULL) {
+		err = SET_ERROR(EIO);
+	} else if (zla->zla_cb != NULL) {
+		if (arc_get_compression(abuf) != ZIO_COMPRESS_OFF ||
+		    arc_is_encrypted(abuf)) {
+			err = SET_ERROR(ENOTSUP);
+		} else {
+			err = mzap_lookup_phys(abuf->b_data,
+			    arc_buf_size(abuf), zla->zla_name, &value);
+		}
+	}
+	zap_lookup_async_fini(zla, err, value);
+}
+
+/* The ZAP's on-disk dnode has been read: read its block 0. */
+static void
+zap_lookup_async_dnode(void *arg, const dbuf_prefetch_os_t *dpo,
+    uint64_t object, const dnode_phys_t *dnp)
+{
+	zap_lookup_async_arg_t *zla = arg;
+
+	if (dnp == NULL || !DMU_OT_IS_VALID(dnp->dn_type) ||
+	    DMU_OT_BYTESWAP(dnp->dn_type) != DMU_BSWAP_ZAP) {
+		zap_lookup_async_fini(zla, SET_ERROR(ENOENT), 0);
+		return;
+	}
+	(void) dbuf_prefetch_phys_data(dpo, object, dnp, 0, 0, zla->zla_prio,
+	    zap_lookup_async_block, zla);
+}
+
+/*
+ * Block 0 of the ZAP is cached, so locking it doesn't wait.  A fat ZAP's
+ * entries are in its leaves, which may not be, so just prefetch the leaf.
+ * That may wait to read an external pointer table, which only very large
+ * ZAPs have.
+ */
+static int
+zap_lookup_async_cached(dnode_t *dn, const char *name, boolean_t lookup,
+    uint64_t *valuep)
+{
+	zap_t *zap;
+	int err =
+	    zap_lock_by_dnode(dn, NULL, RW_READER, TRUE, FALSE, FTAG, &zap);
+	if (err != 0)
+		return (err);
+
+	zap_name_t *zn = zap_name_alloc_str(zap, name, 0);
+	if (zn == NULL) {
+		err = SET_ERROR(ENOTSUP);
+	} else if (!zap->zap_ismicro) {
+		fzap_prefetch(zn);
+		err = SET_ERROR(ENOTSUP);
+	} else if (lookup) {
+		zfs_btree_index_t idx;
+		mzap_ent_t *mze = mze_find(zn, &idx);
+		if (mze == NULL)
+			err = SET_ERROR(ENOENT);
+		else
+			*valuep = MZE_PHYS(zap, mze)->mze_value;
+	}
+	if (zn != NULL)
+		zap_name_free(zn);
+	zap_unlock(zap, FTAG);
+	return (err);
+}
+
+/*
+ * Look name up as zap_lookup() does with one 8-byte integer, but without
+ * waiting for I/O: read the blocks the lookup needs asynchronously, and
+ * look it up when they arrive.  If cb is not NULL, it is called exactly
+ * once, with 0 and the value or with an error, possibly before this
+ * returns and possibly in I/O completion context, where it must not block.
+ * Only a microzap can be searched that way, and only for an exact match:
+ * for a fat ZAP its header is read and, if that is already cached, the
+ * leaf holding name, and cb gets ENOTSUP.  If cb is NULL, this just reads
+ * what looking name up would.
+ */
+void
+zap_lookup_async(objset_t *os, uint64_t zapobj, const char *name,
+    zio_priority_t pri, zap_lookup_cb_t *cb, void *arg)
+{
+	size_t namelen = strnlen(name, ZAP_MAXNAMELEN);
+	uint64_t value = 0;
+	dnode_t *dn;
+	int err;
+
+	if (namelen >= ZAP_MAXNAMELEN) {
+		if (cb != NULL)
+			cb(arg, SET_ERROR(ENAMETOOLONG), 0);
+		return;
+	}
+
+	size_t size = sizeof (zap_lookup_async_arg_t) + namelen + 1;
+	zap_lookup_async_arg_t *zla = kmem_alloc(size, KM_SLEEP);
+	zla->zla_cb = cb;
+	zla->zla_arg = arg;
+	zla->zla_prio = pri;
+	zla->zla_size = size;
+	memcpy(zla->zla_name, name, namelen + 1);
+
+	if (dmu_object_phys_async(os, zapobj, pri, zap_lookup_async_dnode,
+	    zla))
+		return;
+
+	/* The ZAP's dnode block is cached, so holding it doesn't wait. */
+	err = dnode_hold(os, zapobj, FTAG, &dn);
+	if (err != 0) {
+		zap_lookup_async_fini(zla, err, 0);
+		return;
+	}
+	if (DMU_OT_BYTESWAP(dn->dn_type) != DMU_BSWAP_ZAP) {
+		zap_lookup_async_fini(zla, SET_ERROR(EINVAL), 0);
+	} else {
+		rw_enter(&dn->dn_struct_rwlock, RW_READER);
+		int res = dbuf_prefetch_data(dn, 0, 0, pri,
+		    zap_lookup_async_block, zla);
+		rw_exit(&dn->dn_struct_rwlock);
+		if (res < 0) {
+			err = zap_lookup_async_cached(dn, zla->zla_name,
+			    cb != NULL, &value);
+			zap_lookup_async_fini(zla, err, value);
+		}
+	}
+	dnode_rele(dn, FTAG);
 }
 
 /* zap_prefetch_uint64 */
@@ -1270,6 +1428,7 @@ EXPORT_SYMBOL(zap_lookup_uint64);
 EXPORT_SYMBOL(zap_lookup_length_uint64_by_dnode);
 EXPORT_SYMBOL(zap_contains);
 EXPORT_SYMBOL(zap_prefetch);
+EXPORT_SYMBOL(zap_lookup_async);
 EXPORT_SYMBOL(zap_prefetch_uint64);
 EXPORT_SYMBOL(zap_prefetch_object);
 EXPORT_SYMBOL(zap_add);

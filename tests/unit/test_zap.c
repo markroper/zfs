@@ -1587,6 +1587,93 @@ static const MunitParameterEnum zap_type_params[] = {
 	{ 0 },
 };
 
+/* ========== */
+
+/*
+ * mzap_lookup_phys() searches block 0 as read from disk, without a zap_t,
+ * for zap_lookup_async().  It must find exactly what zap_lookup() finds in
+ * the same block, and decline blocks it can't search exactly.
+ */
+static void
+check_mzap_lookup_phys(dnode_t *dn, const char *name)
+{
+	mock_dnode_t *mdn = (mock_dnode_t *)dn;
+	uint64_t want = 0;
+	uint64_t got = 0;
+	int err = zap_lookup_by_dnode(dn, name, sizeof (uint64_t), 1, &want);
+
+	unit_err(mzap_lookup_phys(mock_dnode_block_data(mdn, 0),
+	    mock_dnode_block_size(mdn, 0), name, &got), err);
+	if (err == 0)
+		unit_eq(got, want);
+}
+
+static MunitResult
+test_mzap_lookup_phys(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	dnode_t *dn = mock_zap_create_microzap();
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	char name[MZAP_NAME_LEN + 1];
+	uint64_t val;
+
+	/* Enough entries that the microzap grows past its first block size. */
+	for (int i = 0; i < 40; i++) {
+		(void) snprintf(name, sizeof (name), "e.%d", i);
+		val = i * 3 + 1;
+		unit_ok(zap_add_by_dnode(dn, name, sizeof (uint64_t), 1,
+		    &val, tx));
+	}
+	unit_ok(zap_remove_by_dnode(dn, "e.7", tx));
+
+	/* The longest name a microzap holds. */
+	memset(name, 'x', MZAP_NAME_LEN - 1);
+	name[MZAP_NAME_LEN - 1] = '\0';
+	val = 7;
+	unit_ok(zap_add_by_dnode(dn, name, sizeof (uint64_t), 1, &val, tx));
+	unit_true(mock_zap_is_microzap(dn));
+	unit_gt(mock_dnode_block_size((mock_dnode_t *)dn, 0), 512);
+
+	check_mzap_lookup_phys(dn, "e.0");
+	check_mzap_lookup_phys(dn, "e.39");
+	check_mzap_lookup_phys(dn, name);
+	check_mzap_lookup_phys(dn, "e.7");	/* removed */
+	check_mzap_lookup_phys(dn, "e.");	/* a prefix of names */
+	check_mzap_lookup_phys(dn, "e.390");	/* a name extended */
+	check_mzap_lookup_phys(dn, "nope");
+
+	/* A name too long for a microzap can't be in one. */
+	memset(name, 'x', MZAP_NAME_LEN);
+	name[MZAP_NAME_LEN] = '\0';
+	check_mzap_lookup_phys(dn, name);
+
+	/* A truncated block is declined. */
+	unit_err(mzap_lookup_phys(mock_dnode_block_data((mock_dnode_t *)dn, 0),
+	    MZAP_ENT_LEN, "e.0", &val), ENOTSUP);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	/* So are a fatzap and a microzap with normalization. */
+	for (int i = 0; i < 2; i++) {
+		dn = (i == 0) ? mock_zap_create_fatzap() :
+		    mock_zap_create_norm_microzap(U8_TEXTPREP_TOUPPER);
+		tx = (dmu_tx_t *)mock_tx_create();
+		val = 1;
+		unit_ok(zap_add_by_dnode(dn, "e.0", sizeof (uint64_t), 1,
+		    &val, tx));
+		unit_err(mzap_lookup_phys(
+		    mock_dnode_block_data((mock_dnode_t *)dn, 0),
+		    mock_dnode_block_size((mock_dnode_t *)dn, 0), "e.0", &val),
+		    ENOTSUP);
+		mock_tx_destroy((mock_dmu_tx_t *)tx);
+		mock_zap_destroy(dn);
+	}
+
+	return (MUNIT_OK);
+}
+
 #define	UNIT_TEST_ZAP_TYPES(name, func)	\
 	UNIT_TEST(name, func, zap_type_params)
 
@@ -1640,6 +1727,8 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("norm_conflict",	test_norm_conflict, zap_type_params),
 	UNIT_TEST("norm_realname",	test_norm_realname, zap_type_params),
 	UNIT_TEST("norm_remove",	test_norm_remove, zap_type_params),
+
+	UNIT_TEST("mzap_lookup_phys",	test_mzap_lookup_phys),
 
 	{ 0 },
 };

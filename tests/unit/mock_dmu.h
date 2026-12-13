@@ -40,6 +40,8 @@ size_t mock_dnode_block_count(mock_dnode_t *mdn);
 /* Returns a pointer to the data under the given block id. */
 const void *mock_dnode_block_data(mock_dnode_t *mdn, uint64_t blkid);
 
+size_t mock_dnode_block_size(mock_dnode_t *mdn, uint64_t blkid);
+
 /* Returns the current dnode ref (hold) count. */
 uint64_t mock_dnode_refcount(mock_dnode_t *mdn);
 

@@ -21,6 +21,7 @@
 
 #include <sys/zfs_context.h>
 #include <sys/dmu.h>
+#include <sys/dmu_impl.h>
 #include <sys/dmu_tx.h>
 #include <sys/dnode.h>
 #include <sys/dsl_dataset.h>
@@ -157,6 +158,14 @@ mock_dnode_block_data(mock_dnode_t *mdn, uint64_t blkid)
 	if (blkid >= mdn->mdn_nblocks)
 		return (NULL);
 	return (mdn->mdn_blocks[blkid]->mdb_db.db_data);
+}
+
+size_t
+mock_dnode_block_size(mock_dnode_t *mdn, uint64_t blkid)
+{
+	if (blkid >= mdn->mdn_nblocks)
+		return (0);
+	return (mdn->mdn_blocks[blkid]->mdb_db.db_size);
 }
 
 uint64_t
@@ -406,4 +415,56 @@ dmu_prefetch_wait(objset_t *os, uint64_t object, uint64_t offset,
 {
 	(void) os; (void) object; (void) offset; (void) len;
 	return (EIO);
+}
+
+/*
+ * zap_lookup_async() reads blocks asynchronously only if they aren't cached,
+ * and mock blocks always are, so it takes the path through the dbufs.
+ */
+boolean_t
+dmu_object_phys_async(objset_t *os, uint64_t object, zio_priority_t pri,
+    dmu_object_phys_cb_t *cb, void *arg)
+{
+	(void) os; (void) object; (void) pri; (void) cb; (void) arg;
+	return (B_FALSE);
+}
+
+int
+dbuf_prefetch_data(dnode_t *dn, int64_t level, uint64_t blkid,
+    zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg)
+{
+	(void) dn; (void) level; (void) blkid; (void) prio; (void) cb;
+	(void) arg;
+	return (-1);
+}
+
+int
+dbuf_prefetch_phys_data(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const dnode_phys_t *dnp, int64_t level, uint64_t blkid,
+    zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg)
+{
+	(void) dpo; (void) object; (void) dnp; (void) prio;
+	cb(arg, level, blkid, NULL);
+	return (0);
+}
+
+enum zio_compress
+arc_get_compression(arc_buf_t *buf)
+{
+	(void) buf;
+	return (ZIO_COMPRESS_OFF);
+}
+
+boolean_t
+arc_is_encrypted(arc_buf_t *buf)
+{
+	(void) buf;
+	return (B_FALSE);
+}
+
+uint64_t
+arc_buf_size(arc_buf_t *buf)
+{
+	(void) buf;
+	return (0);
 }

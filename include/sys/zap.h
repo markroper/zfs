@@ -252,6 +252,14 @@ int zap_contains(objset_t *os, uint64_t zapobj, const char *name);
 int zap_contains_by_dnode(dnode_t *dn, const char *name);
 
 /*
+ * Look up name without waiting for I/O; see zap_lookup_async() in zap.c.
+ * cb gets 0 and the value of name, or an error.
+ */
+typedef void zap_lookup_cb_t(void *arg, int err, uint64_t value);
+void zap_lookup_async(objset_t *os, uint64_t zapobj, const char *name,
+    zio_priority_t pri, zap_lookup_cb_t *cb, void *arg);
+
+/*
  * Prefetch the blocks within the ZAP where the given key is stored. The
  * prefetch IO will occure in the background.
  */

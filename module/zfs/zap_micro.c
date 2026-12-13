@@ -400,6 +400,37 @@ mzap_create_impl(dnode_t *dn, int normflags, zap_flags_t flags, dmu_tx_t *tx)
 }
 
 /*
+ * Look up name in block 0 of a ZAP, as read from disk into buf of size
+ * bytes, without a zap_t, so the block may be of any type and is checked.
+ * Only an exact match is found, so return ENOTSUP for a fat ZAP, or for a
+ * microzap with normalization, where names may match in other forms.
+ */
+int
+mzap_lookup_phys(const void *buf, size_t size, const char *name,
+    uint64_t *valuep)
+{
+	const mzap_phys_t *mzp = buf;
+	size_t len = strlen(name);
+
+	if (size < 2 * MZAP_ENT_LEN || mzp->mz_block_type != ZBT_MICRO ||
+	    mzp->mz_normflags != 0)
+		return (SET_ERROR(ENOTSUP));
+	if (len == 0 || len >= MZAP_NAME_LEN)
+		return (SET_ERROR(ENOENT));
+
+	uint64_t nchunks = size / MZAP_ENT_LEN - 1;
+	for (uint64_t i = 0; i < nchunks; i++) {
+		const mzap_ent_phys_t *mze = &mzp->mz_chunk[i];
+
+		if (memcmp(mze->mze_name, name, len + 1) == 0) {
+			*valuep = mze->mze_value;
+			return (0);
+		}
+	}
+	return (SET_ERROR(ENOENT));
+}
+
+/*
  * zn may be NULL; if not specified, it will be computed if needed.
  * See also the comment above zap_entry_normalization_conflict().
  */
