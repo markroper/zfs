@@ -2792,6 +2792,41 @@ The default value of
 .Sy 100%
 will create a maximum of one thread per CPU.
 .
+.It Sy zfs_zil_replay_prime_arc Ns = Ns Sy 0 Ns | Ns 1 Pq int
+When enabled, ZIL replay first parses the log and prefetches what the serial
+replay pass will read: the dnodes of the objects and directories records
+modify, the directory entries of creates, removes, links and renames and the
+dnodes of the objects that removes and renames act on, the partially
+overwritten data blocks and indirect blocks of writes and truncates, and the
+indirect blocks of clones.
+A prefetch that depends on a block not yet read, such as a dnode or a
+directory, continues when that block arrives, so parsing the log doesn't wait
+for reads, and replay starts as soon as the log is parsed.
+When replay is done, it waits for any lookups for removes and renames that
+are still in progress.
+This turns most of the serial reads of replay into cache hits and can greatly
+reduce pool import time when the pool has high read latency and the ZIL is
+large.
+.Pp
+The whole log is primed before replay starts, so the benefit depends on the
+prefetched blocks still being in the ARC when replay reaches them.
+Reading the log itself is serial and is not sped up.
+When the log is on the pool's high-latency devices rather than a separate log
+device, each log block costs one read, so logs of many small synchronous
+commits gain much less than logs of batched operations.
+The objects that removes and renames act on are found only in directories
+stored as micro ZAPs, whose names are all shorter than 50 bytes and whose
+entries fit in
+.Sy zap_micro_max_size ,
+and not in directories with normalization or case-insensitive names.
+Each replay primes at most 262144 records; past that, the rest of the log is
+not primed.
+Logs written in the other byte order are not primed.
+.Pp
+As for other prefetches, a checksum error a priming read finds on one side of
+a mirror is repaired without being counted in the vdev's error statistics or
+reported as an event.
+.
 .It Sy zil_maxblocksize Ns = Ns Sy 131072 Ns B Po 128 KiB Pc Pq uint
 This sets the maximum block size used by the ZIL.
 On very fragmented pools, lowering this

@@ -237,6 +237,10 @@ struct zilog {
 	kcondvar_t	zl_lwb_io_cv;	/* signal when the flush is done */
 	uint64_t	zl_lwb_max_issued_txg; /* max txg when lwb io issued */
 
+	kmutex_t	zl_prime_lock;	/* protects zl_prime_holds */
+	uint64_t	zl_prime_holds;	/* see zil_replay_prime_hold() */
+	kcondvar_t	zl_prime_cv;	/* signalled when it drops to 0 */
+
 	/*
 	 * Max block size for this ZIL.  Note that this can not be changed
 	 * while the ZIL is in use because consumers (ZPL/zvol) need to take
