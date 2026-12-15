@@ -728,8 +728,9 @@ prescient:
 
 	int issued = 0;
 	for (int64_t iblk = ipf_start; iblk < ipf_end; iblk++) {
-		issued += dbuf_prefetch(zf->zf_dnode, 1, iblk,
-		    ZIO_PRIORITY_SYNC_READ, ARC_FLAG_PRESCIENT_PREFETCH);
+		issued += dbuf_prefetch_impl(zf->zf_dnode, 1, iblk,
+		    ZIO_PRIORITY_SYNC_READ, ARC_FLAG_PRESCIENT_PREFETCH, NULL,
+		    NULL);
 	}
 
 	if (!have_lock)

@@ -1174,6 +1174,21 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 	return (0);
 }
 
+/*
+ * Whether a read may write the good data it found over the bad copies of a
+ * child.  Not if its block pointer may have gone stale (ZIO_FLAG_MAYBE_STALE),
+ * as for a prefetch that waited long in the queue or that started from an
+ * on-disk dnode: the block's space may have been freed and reused, so data
+ * that matches the checksum doesn't show what that space holds now, and
+ * "repairing" it would write over the newer block.
+ */
+boolean_t
+vdev_read_self_heal_allowed(const zio_t *zio)
+{
+	return (spa_self_heal_allowed(zio->io_spa) &&
+	    !(zio->io_flags & ZIO_FLAG_MAYBE_STALE));
+}
+
 void
 vdev_free(vdev_t *vd)
 {

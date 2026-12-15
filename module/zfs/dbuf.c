@@ -3746,10 +3746,20 @@ typedef struct dbuf_prefetch_arg {
 	dnode_t *dpa_dnode; /* The dnode associated with the prefetch */
 	zio_priority_t dpa_prio; /* The priority I/Os should be issued at. */
 	arc_flags_t dpa_aflags; /* Flags to pass to the final prefetch. */
+	zio_flag_t dpa_zio_flags; /* Flags for its reads. */
 	dbuf_prefetch_fn dpa_cb; /* prefetch completion callback */
 	dbuf_prefetch_data_fn dpa_data_cb; /* or callback with the data */
 	void *dpa_arg; /* prefetch completion arg */
 } dbuf_prefetch_arg_t;
+
+/*
+ * The reads of explicit prefetches, unlike those of read-ahead
+ * (dbuf_prefetch_impl()), may wait long in the queue behind each other, or
+ * start from an on-disk dnode, so their block pointers may have gone stale
+ * when they are issued; see vdev_read_self_heal_allowed().
+ */
+#define	DBUF_PREFETCH_ZIO_FLAGS	\
+	(ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE | ZIO_FLAG_MAYBE_STALE)
 
 static void
 dbuf_prefetch_fini(dbuf_prefetch_arg_t *dpa, boolean_t io_done)
@@ -3793,7 +3803,7 @@ dbuf_issue_final_prefetch(dbuf_prefetch_arg_t *dpa, blkptr_t *bp)
 	if (BP_IS_EMBEDDED(bp))
 		return (dbuf_prefetch_fini(dpa, B_FALSE));
 
-	int zio_flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE;
+	zio_flag_t zio_flags = dpa->dpa_zio_flags;
 	arc_flags_t aflags =
 	    dpa->dpa_aflags | ARC_FLAG_NOWAIT | ARC_FLAG_PREFETCH;
 	if (dpa->dpa_data_cb == NULL)
@@ -3909,8 +3919,7 @@ dbuf_prefetch_indirect_done(zio_t *zio, const zbookmark_phys_t *zb,
 		(void) arc_read(NULL, dpa->dpa_spa,
 		    bp, dbuf_prefetch_indirect_done, dpa,
 		    ZIO_PRIORITY_SYNC_READ,
-		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
-		    &iter_aflags, &zb);
+		    dpa->dpa_zio_flags, &iter_aflags, &zb);
 	}
 
 	arc_buf_destroy(abuf, private);
@@ -3925,8 +3934,8 @@ dbuf_prefetch_indirect_done(zio_t *zio, const zbookmark_phys_t *zb,
  */
 static int
 dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
-    zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
-    dbuf_prefetch_data_fn data_cb, void *arg)
+    zio_priority_t prio, arc_flags_t aflags, zio_flag_t zio_flags,
+    dbuf_prefetch_fn cb, dbuf_prefetch_data_fn data_cb, void *arg)
 {
 	blkptr_t bp;
 	int epbs, nlevels, curlevel;
@@ -4031,6 +4040,7 @@ dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
 	dpa->dpa_curlevel = curlevel;
 	dpa->dpa_prio = prio;
 	dpa->dpa_aflags = aflags;
+	dpa->dpa_zio_flags = zio_flags;
 	dpa->dpa_spa = dn->dn_objset->os_spa;
 	dpa->dpa_dnode = dn;
 	dpa->dpa_epbs = epbs;
@@ -4066,8 +4076,7 @@ dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
 		(void) arc_read(NULL, dpa->dpa_spa,
 		    &bp, dbuf_prefetch_indirect_done, dpa,
 		    ZIO_PRIORITY_SYNC_READ,
-		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
-		    &iter_aflags, &zb);
+		    dpa->dpa_zio_flags, &iter_aflags, &zb);
 	}
 	return (1);
 no_issue:
@@ -4083,8 +4092,8 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
     zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
     void *arg)
 {
-	return (dbuf_prefetch_common(dn, level, blkid, prio, aflags, cb,
-	    NULL, arg));
+	return (dbuf_prefetch_common(dn, level, blkid, prio, aflags,
+	    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE, cb, NULL, arg));
 }
 
 int
@@ -4092,7 +4101,8 @@ dbuf_prefetch(dnode_t *dn, int64_t level, uint64_t blkid, zio_priority_t prio,
     arc_flags_t aflags)
 {
 
-	return (dbuf_prefetch_impl(dn, level, blkid, prio, aflags, NULL, NULL));
+	return (dbuf_prefetch_common(dn, level, blkid, prio, aflags,
+	    DBUF_PREFETCH_ZIO_FLAGS, NULL, NULL, NULL));
 }
 
 /*
@@ -4109,8 +4119,8 @@ int
 dbuf_prefetch_data(dnode_t *dn, int64_t level, uint64_t blkid,
     zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg)
 {
-	return (dbuf_prefetch_common(dn, level, blkid, prio, 0, NULL, cb,
-	    arg));
+	return (dbuf_prefetch_common(dn, level, blkid, prio, 0,
+	    DBUF_PREFETCH_ZIO_FLAGS, NULL, cb, arg));
 }
 
 void
@@ -4157,6 +4167,7 @@ dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
 	SET_BOOKMARK(&dpa->dpa_zb, dpo->dpo_objset, object, level, blkid);
 	dpa->dpa_curlevel = curlevel;
 	dpa->dpa_prio = prio;
+	dpa->dpa_zio_flags = DBUF_PREFETCH_ZIO_FLAGS;
 	dpa->dpa_spa = dpo->dpo_spa;
 	dpa->dpa_epbs = epbs;
 
@@ -4183,8 +4194,7 @@ dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
 		(void) arc_read(NULL, dpa->dpa_spa,
 		    &bp, dbuf_prefetch_indirect_done, dpa,
 		    ZIO_PRIORITY_SYNC_READ,
-		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
-		    &iter_aflags, &zb);
+		    dpa->dpa_zio_flags, &iter_aflags, &zb);
 	}
 	return (1);
 }

@@ -593,6 +593,7 @@ extern vdev_t *vdev_alloc_common(spa_t *spa, uint_t id, uint64_t guid,
 extern int vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *config,
     vdev_t *parent, uint_t id, int alloctype);
 extern void vdev_free(vdev_t *vd);
+extern boolean_t vdev_read_self_heal_allowed(const zio_t *zio);
 
 /*
  * Add or remove children and parents
