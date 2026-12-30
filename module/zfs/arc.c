@@ -5765,6 +5765,19 @@ arc_read_done(zio_t *zio)
 
 	if (zio->io_error == 0) {
 		arc_hdr_verify(hdr, zio->io_bp);
+
+		/*
+		 * The read found damage that it wasn't allowed to repair, so
+		 * don't keep the data: a later read must find the damage too.
+		 * Drop it now if it was only prefetched, or else once the
+		 * readers that share it are done.
+		 */
+		if (zio->io_post & ZIO_POST_UNREPAIRED) {
+			if (hdr->b_l1hdr.b_buf == NULL)
+				arc_hdr_set_flags(hdr, ARC_FLAG_IO_ERROR);
+			else
+				arc_change_state(arc_uncached, hdr);
+		}
 	} else {
 		/*
 		 * A failed *physical* read leaves the raw/encrypted buffer it

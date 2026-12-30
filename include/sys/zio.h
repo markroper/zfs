@@ -204,6 +204,7 @@ typedef uint64_t zio_flag_t;
 #define	ZIO_FLAG_SPECULATIVE	(1ULL << 8)
 #define	ZIO_FLAG_CONFIG_WRITER	(1ULL << 9)
 #define	ZIO_FLAG_DONT_RETRY	(1ULL << 10)
+#define	ZIO_FLAG_MAYBE_STALE	(1ULL << 11)	/* bp may be stale; no repair */
 #define	ZIO_FLAG_NODATA		(1ULL << 12)
 #define	ZIO_FLAG_INDUCE_DAMAGE	(1ULL << 13)
 #define	ZIO_FLAG_ALLOC_THROTTLED	(1ULL << 14)
@@ -249,6 +250,10 @@ typedef uint64_t zio_flag_t;
 
 #define	ZIO_FLAG_MUSTSUCCEED		0
 #define	ZIO_FLAG_RAW	(ZIO_FLAG_RAW_COMPRESS | ZIO_FLAG_RAW_ENCRYPT)
+
+/* A prefetch holds nothing that keeps its block from being freed. */
+#define	ZIO_FLAG_PREFETCH_READ	(ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE | \
+	ZIO_FLAG_MAYBE_STALE)
 
 #define	ZIO_DDT_CHILD_FLAGS(zio)				\
 	(((zio)->io_flags & ZIO_FLAG_DDT_INHERIT) |		\
@@ -446,6 +451,7 @@ typedef zio_t *zio_pipe_stage_t(zio_t *zio);
 #define	ZIO_POST_REEXECUTE	(1 << 0)
 #define	ZIO_POST_SUSPEND	(1 << 1)
 #define	ZIO_POST_DIO_CHKSUM_ERR	(1 << 2)
+#define	ZIO_POST_UNREPAIRED	(1 << 3)	/* found damage, left it */
 
 /*
  * The io_trim flags are used to specify the type of TRIM to perform.  They
